@@ -140,7 +140,7 @@ def create_profile(
     uid: str = Depends(verify_user)
 ):
 
-    # Calculate BMI
+    # STEP 1: Calculate BMI
     height_m = profile.heightCm / 100
 
     bmi = round(
@@ -148,23 +148,24 @@ def create_profile(
         2
     )
 
-    # Get today's date
+    # STEP 2: Get today's date
     today = datetime.now(
         ZoneInfo("Asia/Kolkata")
     ).date().isoformat()
 
-    # Prepare profile data
+    # STEP 3: Prepare profile data
     profile_data = profile.model_dump()
-
     profile_data["bmi"] = bmi
 
-    # Prepare daily dashboard response
+    # STEP 4: Prepare daily dashboard
     dashboard = {
 
         "date": today,
 
         "profile": {
             "displayName": profile.displayName,
+            "age": profile.age,
+            "sex": profile.sex,
             "heightCm": profile.heightCm,
             "weightKg": profile.weightKg,
             "bmi": bmi,
@@ -222,11 +223,28 @@ def create_profile(
         existing = dashboard_ref.get()
         dashboard = existing.to_dict()
 
-    # STEP 7: Return JSON response
+        # Update profile details in existing dashboard
+        dashboard_ref.update({
+            "profile": dashboard["profile"] | dashboard["profile"]
+        })
+
+        # Replace with latest profile data
+        dashboard["profile"] = {
+            "displayName": profile.displayName,
+            "age": profile.age,
+            "sex": profile.sex,
+            "heightCm": profile.heightCm,
+            "weightKg": profile.weightKg,
+            "bmi": bmi,
+            "goal": profile.goal
+        }
+
+        dashboard_ref.update({
+            "profile": dashboard["profile"]
+        })
+
+    # STEP 7: Return response
     return dashboard
-
-
-
 # REPLACE your existing GET dashboard API
 
 @app.get("/api/v1/dashboard/{day}")
@@ -759,7 +777,6 @@ def get_nutrition_items(
 
     #history
 
-
 @app.get("/api/v1/history/weekly")
 def get_weekly_history(
     uid: str = Depends(verify_user)
@@ -769,36 +786,59 @@ def get_weekly_history(
         ZoneInfo("Asia/Kolkata")
     ).date()
 
-    # Monday of current week
-    week_start = today - timedelta(
-        days=today.weekday()
-    )
+    # Get authenticated user
+    user_ref = db.collection("users").document(uid)
+    user_snapshot = user_ref.get()
 
-    week_end = week_start + timedelta(days=6)
-
-    daily_history = []
-    total_percentage = 0
-    recorded_days = 0
-
-    for i in range(7):
-
-        day = week_start + timedelta(days=i)
-
-        doc_ref = (
-            db.collection("users")
-            .document(uid)
-            .collection("dailyLogs")
-            .document(day.isoformat())
+    if not user_snapshot.exists:
+        raise HTTPException(
+            status_code=404,
+            detail="User not found"
         )
 
-        # Don't query future dates
-        snapshot = doc_ref.get() if day <= today else None
+    # Get user's first registration date
+    created_at = user_snapshot.create_time
 
-        if snapshot is not None and snapshot.exists:
+    if created_at is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Registration date not found"
+        )
+
+    registration_date = created_at.astimezone(
+        ZoneInfo("Asia/Kolkata")
+    ).date()
+
+    if registration_date > today:
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid registration date"
+        )
+
+    daily_history = []
+    total_percentage = 0.0
+    recorded_days = 0
+
+    current_date = registration_date
+
+    # Registration date to today
+    while current_date <= today:
+
+        selected_date = current_date.isoformat()
+
+        doc_ref = (
+            user_ref.collection("dailyLogs")
+            .document(selected_date)
+        )
+
+        snapshot = doc_ref.get()
+
+        if snapshot.exists:
+
             data = snapshot.to_dict() or {}
 
             percentage = round(
-                float(data.get("overallPercentage", 0)),
+                float(data.get("overallPercentage", 0) or 0),
                 2
             )
 
@@ -806,35 +846,29 @@ def get_weekly_history(
             total_percentage += percentage
 
         else:
-            percentage = 0
+            # Missing date returns 0%
+            percentage = 0.0
 
         daily_history.append({
-            "date": day.isoformat(),
-            "day": day.strftime("%A"),
+            "date": selected_date,
+            "day": current_date.strftime("%A"),
             "overallPercentage": percentage
         })
 
+        current_date += timedelta(days=1)
+
+    # Average of existing records
     weekly_percentage = round(
         total_percentage / recorded_days, 2
-    ) if recorded_days else 0
+    ) if recorded_days else 0.0
 
     return {
-        "weekStart": week_start.isoformat(),
-        "weekEnd": week_end.isoformat(),
+        "weekStart": registration_date.isoformat(),
+        "weekEnd": today.isoformat(),
         "recordedDays": recorded_days,
         "weeklyPercentage": weekly_percentage,
         "dailyHistory": daily_history
     }
-
-
-
-
-
-
-
-
-
-
 
 
 
@@ -968,4 +1002,109 @@ async def analyze_food(
         raise HTTPException(
             status_code=502,
             detail="Food analysis failed. Check terminal logs."
+        )
+
+
+
+
+
+#String Ai calculate
+
+
+# Request model
+class FoodRequest(BaseModel):
+    foods: str = Field(min_length=1)
+
+
+# Response model
+class FoodResponse(BaseModel):
+    calories: float = Field(ge=0)
+    proteinGrams: float = Field(ge=0)
+    carbsGrams: float = Field(ge=0)
+    fatGrams: float = Field(ge=0)
+
+
+# AI Food Text Analysis API
+@app.post(
+    "/api/v1/food/analyze-text",
+    response_model=FoodResponse
+)
+async def analyze_food_text(
+    request: FoodRequest,
+    uid: str = Depends(verify_user)
+):
+
+    prompt = f"""
+    You are a professional food nutrition estimation assistant.
+
+    Food items provided by the user:
+    {request.foods}
+
+    Instructions:
+    1. Identify every food item.
+    2. Interpret numbers as quantities of each food.
+    3. Interpret food varieties correctly.
+    4. Use typical edible serving sizes when weight is not provided.
+    5. Calculate combined nutritional values.
+    6. Estimate total calories, protein, carbohydrates and fat.
+    7. Return nonnegative numerical values.
+    8. Return only the requested JSON response.
+    """
+
+    try:
+
+        # Send request to Gemini AI
+        result = client.models.generate_content(
+            model="gemini-3.5-flash-lite",
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=FoodResponse
+            )
+        )
+
+        # Check Gemini response
+        if not result.text:
+            raise ValueError("Gemini returned an empty response")
+
+        # Validate JSON response
+        food = FoodResponse.model_validate_json(result.text)
+
+        # Return nutritional values
+        return FoodResponse(
+            calories=round(food.calories, 2),
+            proteinGrams=round(food.proteinGrams, 2),
+            carbsGrams=round(food.carbsGrams, 2),
+            fatGrams=round(food.fatGrams, 2)
+        )
+
+    except ServerError as e:
+
+        print("GEMINI SERVER ERROR:", repr(e))
+
+        raise HTTPException(
+            status_code=503,
+            detail="Gemini service temporarily unavailable"
+        )
+
+    except ClientError as e:
+
+        print("GEMINI CLIENT ERROR:", repr(e))
+
+        raise HTTPException(
+            status_code=502,
+            detail="Gemini request rejected"
+        )
+
+    except HTTPException:
+        raise
+
+    except Exception as e:
+
+        print("FOOD ANALYSIS ERROR:", repr(e))
+        traceback.print_exc()
+
+        raise HTTPException(
+            status_code=500,
+            detail="Food analysis failed"
         )
