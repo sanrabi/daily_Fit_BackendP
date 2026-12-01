@@ -40,7 +40,14 @@ from fastapi import (
 
 app = FastAPI(title="DailyFit API")
 
-cred = credentials.Certificate("serviceAccountKey.json")
+# Firebase credentials: local Mac or Render
+if os.path.exists("/etc/secrets/serviceAccountKey.json"):
+    firebase_key_path = "/etc/secrets/serviceAccountKey.json"
+else:
+    firebase_key_path = Path(__file__).resolve().parent / "serviceAccountKey.json"
+
+cred = credentials.Certificate(str(firebase_key_path))
+
 firebase_admin.initialize_app(cred)
 db = firestore.client()
 
