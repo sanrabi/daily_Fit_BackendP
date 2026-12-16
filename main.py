@@ -17,12 +17,15 @@ from typing import Optional
 
 from openai import OpenAI
 import base64
+import logging
 import os
 from dotenv import load_dotenv
 from pathlib import Path
 from google import genai
 from google.genai import types
 from google.genai.errors import ClientError, ServerError
+from firebase_admin import messaging
+from firebase_admin.exceptions import FirebaseError
 from fastapi import (
     FastAPI,
     UploadFile,
@@ -40,22 +43,34 @@ from fastapi import (
 
 app = FastAPI(title="DailyFit API")
 
-# Firebase credentials: local Mac or Render
-if os.path.exists("/etc/secrets/serviceAccountKey.json"):
-    firebase_key_path = "/etc/secrets/serviceAccountKey.json"
-else:
-    firebase_key_path = Path(__file__).resolve().parent / "serviceAccountKey.json"
+load_dotenv(Path(__file__).resolve().parent / ".env")
 
-cred = credentials.Certificate(str(firebase_key_path))
+# Prefer explicitly configured secret files, then platform secrets, local
+# ignored development credentials, and finally Application Default Credentials.
+firebase_key_path = (
+    os.getenv("FIREBASE_SERVICE_ACCOUNT_PATH")
+    or os.getenv("GOOGLE_APPLICATION_CREDENTIALS")
+)
+
+if firebase_key_path:
+    if not Path(firebase_key_path).is_file():
+        raise RuntimeError("Configured Firebase service account file not found")
+    cred = credentials.Certificate(firebase_key_path)
+else:
+    secret_key_path = Path("/etc/secrets/serviceAccountKey.json")
+    local_key_path = Path(__file__).resolve().parent / "serviceAccountKey.json"
+
+    if secret_key_path.is_file():
+        cred = credentials.Certificate(str(secret_key_path))
+    elif local_key_path.is_file():
+        cred = credentials.Certificate(str(local_key_path))
+    else:
+        cred = credentials.ApplicationDefault()
 
 firebase_admin.initialize_app(cred)
 db = firestore.client()
 
 security = HTTPBearer()
-
-
-
-load_dotenv(Path(__file__).resolve().parent / ".env")
 
 api_key = os.getenv("GEMINI_API_KEY")
 
@@ -409,6 +424,10 @@ class WorkoutUpdate(BaseModel):
     durationMinutes: int = Field(gt=0)
 
 
+class DeviceTokenRegistration(BaseModel):
+    fcmToken: str = Field(min_length=1, max_length=4096)
+
+
 
 # ======================================
 # HELPER - GET DAILY DOCUMENT
@@ -506,6 +525,54 @@ def add_daily_data(uid, day, category, values):
         return data
 
     return save_data(transaction)
+
+
+def send_workout_notification(uid):
+    user_snapshot = db.collection("users").document(uid).get()
+    user_data = user_snapshot.to_dict() if user_snapshot.exists else None
+    token = (user_data or {}).get("fcmToken")
+
+    if not token:
+        return "not_registered"
+
+    message = messaging.Message(
+        notification=messaging.Notification(
+            title="Workout logged",
+            body="Your workout was added to today's activity."
+        ),
+        token=token,
+        apns=messaging.APNSConfig(
+            payload=messaging.APNSPayload(
+                aps=messaging.Aps(sound="default")
+            )
+        )
+    )
+
+    try:
+        messaging.send(message)
+    except FirebaseError:
+        logging.getLogger(__name__).error(
+            "Workout push notification delivery failed"
+        )
+        return "failed"
+
+    return "sent"
+
+
+@app.post("/api/v1/notifications/device-token")
+def register_device_token(
+    request: DeviceTokenRegistration,
+    uid: str = Depends(verify_user)
+):
+    db.collection("users").document(uid).set(
+        {
+            "fcmToken": request.fcmToken,
+            "fcmTokenUpdatedAt": firestore.SERVER_TIMESTAMP
+        },
+        merge=True
+    )
+
+    return {"message": "Device token registered successfully"}
 
 
 @app.patch("/api/v1/profile/bmi")
@@ -672,7 +739,7 @@ def add_workouts(
     uid: str = Depends(verify_user)
 ):
 
-    return add_daily_data(
+    result = add_daily_data(
         uid,
         request.date,
         "workouts",
@@ -680,6 +747,9 @@ def add_workouts(
             "totalMinutes": request.durationMinutes
         }
     )
+
+    result["pushNotification"] = send_workout_notification(uid)
+    return result
 
 
 
