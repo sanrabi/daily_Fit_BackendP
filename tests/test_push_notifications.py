@@ -53,9 +53,15 @@ class FakeCollection:
 class FakeDatabase:
     def __init__(self):
         self.data = {}
+        self.recursive_delete_error = None
 
     def collection(self, name):
         return FakeCollection(self, name)
+
+    def recursive_delete(self, document):
+        if self.recursive_delete_error:
+            raise self.recursive_delete_error
+        self.data.get(document.collection, {}).pop(document.document_id, None)
 
 
 class FakeGenAIClient:
@@ -182,6 +188,83 @@ class PushNotificationTests(unittest.TestCase):
         self.assertEqual(
             message.apns.payload.aps.sound,
             "default"
+        )
+
+
+class AccountDeletionTests(unittest.TestCase):
+    def setUp(self):
+        self.database = FakeDatabase()
+        main.db = self.database
+        from fastapi.testclient import TestClient
+
+        self.client = TestClient(main.app)
+
+    def request_as_user(self, **kwargs):
+        with patch.object(
+            main.auth, "verify_id_token", return_value={"uid": "verified-user"}
+        ):
+            return self.client.request(
+                "DELETE",
+                "/api/v1/account",
+                headers={"Authorization": "Bearer valid-token"},
+                **kwargs
+            )
+
+    def test_account_deletion_requires_authentication(self):
+        response = self.client.delete("/api/v1/account")
+
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(self.database.data, {})
+
+    def test_deletion_uses_verified_uid_and_preserves_other_users(self):
+        self.database.data["users"] = {
+            "verified-user": {
+                "profile": {"displayName": "Test"},
+                "dailyLogs": {"2026-12-18": {"calories": 100}}
+            },
+            "other-user": {
+                "profile": {"displayName": "Do not delete"},
+                "dailyLogs": {"2026-12-18": {"calories": 200}}
+            }
+        }
+
+        with patch.object(main.auth, "delete_user") as delete_user:
+            response = self.request_as_user(json={"uid": "other-user"})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json(),
+            {"message": "Account deleted successfully"}
+        )
+        self.assertNotIn("verified-user", self.database.data["users"])
+        self.assertEqual(
+            self.database.data["users"]["other-user"]["dailyLogs"],
+            {"2026-12-18": {"calories": 200}}
+        )
+        delete_user.assert_called_once_with("verified-user")
+
+    def test_firestore_deletion_failure_does_not_delete_auth_account(self):
+        self.database.recursive_delete_error = RuntimeError("Firestore failed")
+
+        with patch.object(main.auth, "delete_user") as delete_user:
+            response = self.request_as_user()
+
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(response.json()["detail"], "Failed to delete account data")
+        delete_user.assert_not_called()
+
+    def test_auth_deletion_failure_reports_partial_deletion(self):
+        with patch.object(
+            main.auth,
+            "delete_user",
+            side_effect=RuntimeError("Auth failed")
+        ):
+            response = self.request_as_user()
+
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(
+            response.json()["detail"],
+            "Account data was deleted, but Firebase Auth account deletion failed"
         )
 
 

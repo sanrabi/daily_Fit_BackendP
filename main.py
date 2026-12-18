@@ -154,6 +154,38 @@ def verify_user(
         )
 
 
+@app.delete("/api/v1/account")
+def delete_account(uid: str = Depends(verify_user)):
+    user_ref = db.collection("users").document(uid)
+
+    try:
+        db.recursive_delete(user_ref)
+    except Exception:
+        logging.getLogger(__name__).exception(
+            "Failed to delete Firestore data for account"
+        )
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to delete account data"
+        )
+
+    try:
+        auth.delete_user(uid)
+    except Exception:
+        logging.getLogger(__name__).exception(
+            "Firestore data was deleted, but Firebase Auth account deletion failed"
+        )
+        raise HTTPException(
+            status_code=500,
+            detail=(
+                "Account data was deleted, but Firebase Auth account "
+                "deletion failed"
+            )
+        )
+
+    return {"message": "Account deleted successfully"}
+
+
 # STEP 4: Create Profile API
 
 @app.post("/api/v1/profile")
